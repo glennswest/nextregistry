@@ -1,0 +1,195 @@
+---
+# Namespace
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nextregistry-system
+---
+# Headless service for StatefulSet DNS (peer discovery)
+apiVersion: v1
+kind: Service
+metadata:
+  name: nextregistry
+  namespace: nextregistry-system
+spec:
+  clusterIP: None
+  selector:
+    app: nextregistry
+  ports:
+  - port: 5000
+    name: registry
+  - port: 8080
+    name: api
+  - port: 2049
+    name: nfs
+---
+# Client-facing service (load balanced, for external push/pull)
+apiVersion: v1
+kind: Service
+metadata:
+  name: nextregistry-lb
+  namespace: nextregistry-system
+spec:
+  selector:
+    app: nextregistry
+  ports:
+  - port: 5000
+    name: registry
+  - port: 8080
+    name: api
+---
+# StatefulSet: combined pod with registry + NFS sidecar
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nextregistry
+  namespace: nextregistry-system
+spec:
+  replicas: 3
+  serviceName: nextregistry
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: nextregistry
+  template:
+    metadata:
+      labels:
+        app: nextregistry
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                app: nextregistry
+            topologyKey: kubernetes.io/hostname
+      containers:
+      # Registry container — OCI push/pull, layer extraction, peer replication
+      - name: registry
+        image: ghcr.io/glennswest/nextregistry:latest
+        args:
+        - serve
+        - --config
+        - /etc/nextregistry/config.toml
+        ports:
+        - containerPort: 5000
+          name: registry
+        - containerPort: 8080
+          name: api
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: NEXTREGISTRY_HEADLESS_SVC
+          value: "nextregistry.nextregistry-system.svc"
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/nextregistry
+        - name: config
+          mountPath: /etc/nextregistry
+        readinessProbe:
+          httpGet:
+            path: /v2/
+            port: 5000
+          initialDelaySeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /v2/
+            port: 5000
+          initialDelaySeconds: 10
+        resources:
+          requests:
+            cpu: 250m
+            memory: 256Mi
+          limits:
+            cpu: "4"
+            memory: 4Gi
+      # NFS sidecar — serves overlay exports to containers on this node
+      - name: nfs
+        image: ghcr.io/glennswest/nextnfs:latest
+        args:
+        - serve
+        - --data-dir
+        - /var/lib/nextregistry
+        ports:
+        - containerPort: 2049
+          name: nfs
+          hostPort: 2049
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/nextregistry
+        securityContext:
+          capabilities:
+            add:
+            - SYS_ADMIN
+        readinessProbe:
+          tcpSocket:
+            port: 2049
+          initialDelaySeconds: 5
+        livenessProbe:
+          tcpSocket:
+            port: 2049
+          initialDelaySeconds: 10
+        resources:
+          requests:
+            cpu: 250m
+            memory: 256Mi
+          limits:
+            cpu: "4"
+            memory: 4Gi
+      volumes:
+      - name: config
+        configMap:
+          name: nextregistry-config
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: local-storage
+      resources:
+        requests:
+          storage: 500Gi
+---
+# Local storage class (if not already present)
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-storage
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+---
+# Default config
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextregistry-config
+  namespace: nextregistry-system
+data:
+  config.toml: |
+    [server]
+    data_dir = "/var/lib/nextregistry"
+    api_listen = "0.0.0.0:8080"
+
+    [registry]
+    enabled = true
+    listen = "0.0.0.0:5000"
+
+    [registry.replication]
+    discovery = "dns"
+    headless_service = "nextregistry.nextregistry-system.svc"
+    write_quorum = "majority"
+    read_repair = true
+    scrub_enabled = true
+    scrub_interval_hours = 24
+
+    [registry.gc]
+    enabled = true
+    interval_hours = 6
+    grace_period_hours = 24
+
+    [verity]
+    enabled = true
+    algorithm = "sha256"
